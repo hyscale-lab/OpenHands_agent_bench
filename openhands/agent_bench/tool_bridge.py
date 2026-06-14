@@ -58,6 +58,25 @@ def decode_b64(value: str | None) -> bytes:
         raise AgentBenchBridgeError(f"invalid base64 in bridge response: {exc}") from exc
 
 
+def env_positive_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def default_tool_timeout_seconds() -> float:
+    return env_positive_float("AGENT_BENCH_TOOL_TIMEOUT_SECONDS", 120.0)
+
+
+def default_file_tool_timeout_seconds() -> float:
+    return env_positive_float("AGENT_BENCH_FILE_TOOL_TIMEOUT_SECONDS", 30.0)
+
+
 class BridgeClient:
     def __init__(
         self,
@@ -91,7 +110,7 @@ class BridgeClient:
             stdin_bytes = stdin
         else:
             stdin_bytes = stdin.encode("utf-8")
-        timeout_ms = max(1, int((timeout_seconds or 120) * 1000))
+        timeout_ms = max(1, int((timeout_seconds or default_tool_timeout_seconds()) * 1000))
         payload: dict[str, Any] = {
             "type": "exec",
             "id": request_id or f"{self.request_prefix}-{uuid.uuid4().hex}",

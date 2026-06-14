@@ -49,6 +49,11 @@ def write_json(path: Path, payload: object) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+def set_positive_env(name: str, value: int | None) -> None:
+    if value is not None:
+        os.environ[name] = str(value)
+
+
 class EventRecorder:
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -136,6 +141,8 @@ def run_agent_bench_session(args: argparse.Namespace) -> int:
         or "/workspace"
     )
     os.environ["AGENT_BENCH_OPENHANDS_SESSION_ID"] = args.session_id
+    set_positive_env("AGENT_BENCH_TOOL_TIMEOUT_SECONDS", args.tool_timeout)
+    set_positive_env("AGENT_BENCH_FILE_TOOL_TIMEOUT_SECONDS", args.file_tool_timeout)
 
     instruction = read_instruction(args).strip()
     artifacts_dir = Path(args.artifacts_dir).expanduser()
@@ -228,6 +235,14 @@ def run_agent_bench_session(args: argparse.Namespace) -> int:
         "model": litellm_model_name(args.model, args.provider),
         "provider": args.provider,
         "base_url": args.base_url,
+        "limits": {
+            "max_iterations": args.max_iterations,
+            "llm_timeout_seconds": args.llm_timeout,
+            "tool_timeout_seconds": args.tool_timeout,
+            "file_tool_timeout_seconds": args.file_tool_timeout,
+            "context_length": args.context_length,
+            "max_output_tokens": args.max_output_tokens,
+        },
         "llm_metrics": metrics_data,
         **tokens,
     }
@@ -273,6 +288,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--toolsets", default="terminal,file_editor,task_tracker", help="Comma-separated tools to enable.")
     parser.add_argument("--max-iterations", type=int, default=90, help="Maximum agent iterations.")
     parser.add_argument("--llm-timeout", type=int, default=300, help="LLM request timeout in seconds.")
+    parser.add_argument("--tool-timeout", type=int, default=None, help="Default Agent Bench tool timeout in seconds.")
+    parser.add_argument("--file-tool-timeout", type=int, default=None, help="Default Agent Bench file-tool timeout in seconds.")
+    parser.add_argument("--context-length", type=int, default=None, help="Model context window hint in tokens.")
+    parser.add_argument("--max-output-tokens", type=int, default=None, help="Maximum model output tokens hint.")
     parser.add_argument("--temperature", type=float, default=None, help="Optional sampling temperature.")
     return parser
 
@@ -282,6 +301,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not args.instruction_file and not args.instruction:
         parser.error("one of --instruction-file or --instruction is required")
+    for name in ("max_iterations", "llm_timeout", "tool_timeout", "file_tool_timeout", "context_length", "max_output_tokens"):
+        value = getattr(args, name)
+        if value is not None and value <= 0:
+            parser.error(f"--{name.replace('_', '-')} must be a positive integer")
     return run_agent_bench_session(args)
 
 

@@ -4,15 +4,18 @@ import base64
 import importlib
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import threading
 import types
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from openhands.agent_bench.tool_bridge import BridgeClient, bridge_endpoint
+from openhands.agent_bench.tool_bridge import BridgeClient, BridgeExecResult, bridge_endpoint
 
 
 class CaptureHandler(BaseHTTPRequestHandler):
@@ -103,6 +106,69 @@ class ToolBridgeTest(unittest.TestCase):
                 sys.modules.pop("openhands.sdk.tool", None)
             else:
                 sys.modules["openhands.sdk.tool"] = previous_sdk_tool
+
+    def test_file_editor_falls_back_when_sandbox_lacks_python3(self) -> None:
+        from openhands.agent_bench.tools import AgentBenchFileEditorExecutor
+
+        class FakeClient:
+            def __init__(self) -> None:
+                self.calls: list[list[str]] = []
+
+            def exec_argv(
+                self,
+                argv: list[str],
+                *,
+                cwd: str | None = None,  # noqa: ARG002
+                env: dict[str, str] | None = None,
+                stdin: str | bytes | None = None,
+                timeout_seconds: float | None = None,  # noqa: ARG002
+                request_id: str | None = None,  # noqa: ARG002
+            ) -> BridgeExecResult:
+                self.calls.append(argv)
+                if argv[0] == "python3":
+                    return BridgeExecResult(
+                        exit_code=127,
+                        stdout=b'OCI runtime exec failed: exec: "python3": executable file not found in $PATH\n',
+                        stderr=b"",
+                    )
+                completed = subprocess.run(
+                    argv,
+                    input=stdin.encode("utf-8") if isinstance(stdin, str) else stdin,
+                    env={**os.environ, **(env or {})},
+                    capture_output=True,
+                    check=False,
+                )
+                return BridgeExecResult(
+                    exit_code=completed.returncode,
+                    stdout=completed.stdout,
+                    stderr=completed.stderr,
+                )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "sample.txt"
+            path.write_text("alpha beta\nbeta gamma\n", encoding="utf-8")
+            with patch.dict(os.environ, {"AGENT_BENCH_TOOL_BRIDGE_ENDPOINT": "http://127.0.0.1:19010/v1/exec"}):
+                editor = AgentBenchFileEditorExecutor(cwd=tmpdir, session_id="session-one")
+            fake_client = FakeClient()
+            editor.client = fake_client  # type: ignore[assignment]
+
+            view = editor._run_editor({"command": "view", "path": str(path), "view_range": [1, -1]})
+            self.assertEqual(view.get("error"), "")
+            self.assertIn("alpha beta", str(view.get("text")))
+
+            replaced = editor._run_editor(
+                {
+                    "command": "str_replace",
+                    "path": str(path),
+                    "old_str": "beta gamma",
+                    "new_str": "delta gamma",
+                }
+            )
+            self.assertEqual(replaced.get("error"), "")
+            self.assertEqual(path.read_text(encoding="utf-8"), "alpha beta\ndelta gamma\n")
+            self.assertEqual(fake_client.calls[0][0], "python3")
+            self.assertEqual(fake_client.calls[1][0], "bash")
+            self.assertEqual(fake_client.calls[2][0], "bash")
 
 
 if __name__ == "__main__":

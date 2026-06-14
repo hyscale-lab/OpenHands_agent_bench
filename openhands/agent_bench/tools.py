@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 from typing import TYPE_CHECKING
 
-from openhands.agent_bench.tool_bridge import AgentBenchBridgeError, BridgeClient
+from openhands.agent_bench.tool_bridge import (
+    AgentBenchBridgeError,
+    BridgeClient,
+    default_file_tool_timeout_seconds,
+    default_tool_timeout_seconds,
+)
 
 if TYPE_CHECKING:
     from openhands.sdk.conversation import LocalConversation
@@ -52,7 +58,7 @@ class AgentBenchTerminalExecutor(ToolExecutor):
             result = self.client.exec_argv(
                 [os.getenv("AGENT_BENCH_SANDBOX_BASH", "bash"), "-lc", wrapped],
                 cwd=self._cwd,
-                timeout_seconds=float(action.timeout or 120),
+                timeout_seconds=float(action.timeout or default_tool_timeout_seconds()),
             )
             output, next_cwd = self._split_cwd_marker(result.combined_text)
             if next_cwd:
@@ -194,10 +200,227 @@ except Exception as exc:
 """
 
 
+EDITOR_SHELL_SCRIPT = r"""
+set -u
+
+tmp="${TMPDIR:-/tmp}/agent-bench-openhands-editor-$$"
+mkdir -p "$tmp" || exit 1
+trap 'rm -rf "$tmp"' EXIT
+
+decode_var() {
+    name="$1"
+    target="$2"
+    eval "value=\${$name:-}"
+    if [ -n "$value" ]; then
+        printf '%s' "$value" | base64 -d > "$target" 2>"$tmp/decode_error" || {
+            printf 'failed to decode %s: %s' "$name" "$(cat "$tmp/decode_error")" > "$tmp/error"
+            return 1
+        }
+    else
+        : > "$target"
+    fi
+}
+
+emit_file() {
+    label="$1"
+    file="$2"
+    printf '__AGENT_BENCH_EDITOR_%s__\n' "$label"
+    base64 < "$file"
+    printf '\n__AGENT_BENCH_EDITOR_END_%s__\n' "$label"
+}
+
+emit_value() {
+    label="$1"
+    value="$2"
+    printf '__AGENT_BENCH_EDITOR_%s__\n' "$label"
+    printf '%s' "$value" | base64
+    printf '\n__AGENT_BENCH_EDITOR_END_%s__\n' "$label"
+}
+
+finish() {
+    emit_value ERROR "$(cat "$tmp/error" 2>/dev/null || true)"
+    emit_file TEXT "$tmp/text"
+    emit_file OLD_CONTENT "$tmp/old_content"
+    emit_file NEW_CONTENT "$tmp/new_content"
+    emit_value PREV_EXIST "$(cat "$tmp/prev_exist")"
+}
+
+fail() {
+    printf '%s' "$1" > "$tmp/error"
+    finish
+    exit 0
+}
+
+: > "$tmp/error"
+: > "$tmp/text"
+: > "$tmp/old_content"
+: > "$tmp/new_content"
+printf 'false' > "$tmp/prev_exist"
+
+decode_var COMMAND_B64 "$tmp/command" || fail "$(cat "$tmp/error")"
+decode_var PATH_B64 "$tmp/path" || fail "$(cat "$tmp/error")"
+decode_var FILE_TEXT_B64 "$tmp/file_text" || fail "$(cat "$tmp/error")"
+decode_var OLD_STR_B64 "$tmp/old_str" || fail "$(cat "$tmp/error")"
+decode_var NEW_STR_B64 "$tmp/new_str" || fail "$(cat "$tmp/error")"
+decode_var INSERT_LINE_B64 "$tmp/insert_line" || fail "$(cat "$tmp/error")"
+
+command="$(cat "$tmp/command")"
+path="$(cat "$tmp/path")"
+if [ -e "$path" ]; then
+    printf 'true' > "$tmp/prev_exist"
+fi
+
+case "$command" in
+    view)
+        if [ -d "$path" ]; then
+            {
+                printf '%s/\n' "$path"
+                find "$path" -mindepth 1 -maxdepth 2 ! -name '.*' 2>/dev/null | sort | awk -v root="$path" '
+                    {
+                        rel = substr($0, length(root) + 2)
+                        depth = gsub("/", "/", rel)
+                        indent = depth == 0 ? "  " : "    "
+                        name = rel
+                        sub(".*/", "", name)
+                        suffix = system("[ -d " q $0 q " ]") == 0 ? "/" : ""
+                        print indent name suffix
+                    }
+                    BEGIN { q = sprintf("%c", 39) }
+                '
+            } > "$tmp/text"
+        elif [ -e "$path" ]; then
+            cp "$path" "$tmp/old_content" || fail "failed to read file: $path"
+            cp "$path" "$tmp/new_content" || fail "failed to read file: $path"
+            if [ -n "${VIEW_START:-}" ] && [ -n "${VIEW_END:-}" ]; then
+                awk -v start="$VIEW_START" -v end="$VIEW_END" '
+                    BEGIN {
+                        if (start < 1) start = 1
+                    }
+                    NR >= start && (end < 0 || NR <= end) {
+                        printf "%6d\t%s\n", NR, $0
+                    }
+                ' "$path" > "$tmp/text"
+            else
+                awk '{ printf "%6d\t%s\n", NR, $0 }' "$path" > "$tmp/text"
+            fi
+        else
+            fail "No such file or directory: $path"
+        fi
+        ;;
+    create)
+        if [ -e "$path" ]; then
+            fail "File already exists: $path"
+        fi
+        mkdir -p "$(dirname "$path")" || fail "failed to create parent directory: $(dirname "$path")"
+        cp "$tmp/file_text" "$path" || fail "failed to create file: $path"
+        cp "$tmp/file_text" "$tmp/new_content"
+        printf 'Created file: %s' "$path" > "$tmp/text"
+        ;;
+    write)
+        if [ -e "$path" ]; then
+            cp "$path" "$tmp/old_content" || fail "failed to read file: $path"
+        fi
+        mkdir -p "$(dirname "$path")" || fail "failed to create parent directory: $(dirname "$path")"
+        cp "$tmp/file_text" "$path" || fail "failed to write file: $path"
+        cp "$tmp/file_text" "$tmp/new_content"
+        printf 'Wrote file: %s' "$path" > "$tmp/text"
+        ;;
+    str_replace)
+        if [ ! -e "$path" ]; then
+            fail "No such file or directory: $path"
+        fi
+        cp "$path" "$tmp/old_content" || fail "failed to read file: $path"
+        awk -v old_file="$tmp/old_str" -v new_file="$tmp/new_str" -v input_file="$path" -v output_file="$tmp/new_content" -v error_file="$tmp/error" '
+            BEGIN {
+                RS = "\0"
+                ORS = ""
+                getline old < old_file
+                close(old_file)
+                getline new < new_file
+                close(new_file)
+                getline content < input_file
+                close(input_file)
+                if (old == "") {
+                    print "old_str is required" > error_file
+                    exit
+                }
+                count = 0
+                pos = 1
+                output = ""
+                while ((idx = index(substr(content, pos), old)) > 0) {
+                    count += 1
+                    output = output substr(content, pos, idx - 1)
+                    if (count == 1) {
+                        output = output new
+                    } else {
+                        output = output old
+                    }
+                    pos += idx - 1 + length(old)
+                }
+                output = output substr(content, pos)
+                if (count != 1) {
+                    print "old_str must appear exactly once, found " count > error_file
+                    exit
+                }
+                print output > output_file
+            }
+        '
+        if [ -s "$tmp/error" ]; then
+            fail "$(cat "$tmp/error")"
+        fi
+        cp "$tmp/new_content" "$path" || fail "failed to write file: $path"
+        printf 'Replaced text in: %s' "$path" > "$tmp/text"
+        ;;
+    insert)
+        if [ ! -e "$path" ]; then
+            fail "No such file or directory: $path"
+        fi
+        cp "$path" "$tmp/old_content" || fail "failed to read file: $path"
+        insert_line="$(cat "$tmp/insert_line")"
+        case "$insert_line" in
+            ''|*[!0-9-]*) fail "insert_line must be an integer" ;;
+        esac
+        line_count="$(awk 'END { print NR + 0 }' "$path")"
+        if [ "$insert_line" -lt 0 ]; then
+            insert_line=0
+        elif [ "$insert_line" -gt "$line_count" ]; then
+            insert_line="$line_count"
+        fi
+        awk -v insert_line="$insert_line" -v new_file="$tmp/new_str" '
+            BEGIN {
+                while ((getline line < new_file) > 0) {
+                    new_text = new_text line "\n"
+                }
+                close(new_file)
+            }
+            NR == insert_line + 1 && !inserted {
+                printf "%s", new_text
+                inserted = 1
+            }
+            { print }
+            END {
+                if (!inserted) {
+                    printf "%s", new_text
+                }
+            }
+        ' "$path" > "$tmp/new_content"
+        cp "$tmp/new_content" "$path" || fail "failed to write file: $path"
+        printf 'Inserted text in: %s' "$path" > "$tmp/text"
+        ;;
+    *)
+        fail "Unsupported command: $command"
+        ;;
+esac
+
+finish
+"""
+
+
 class AgentBenchFileEditorExecutor(ToolExecutor):
     def __init__(self, *, cwd: str | None = None, session_id: str | None = None) -> None:
         self.client = BridgeClient(cwd=cwd, session_id=session_id)
         self._history: dict[str, list[str | None]] = {}
+        self._use_shell_editor = False
 
     def __call__(self, action, conversation: "LocalConversation | None" = None):  # noqa: ARG002
         from openhands.tools.file_editor.definition import FileEditorObservation
@@ -246,11 +469,16 @@ class AgentBenchFileEditorExecutor(ToolExecutor):
         )
 
     def _run_editor(self, payload: dict[str, object]) -> dict[str, object]:
+        if self._use_shell_editor:
+            return self._run_editor_shell(payload)
         result = self.client.exec_argv(
             ["python3", "-c", EDITOR_SCRIPT],
             stdin=json.dumps(payload, ensure_ascii=False),
-            timeout_seconds=30,
+            timeout_seconds=default_file_tool_timeout_seconds(),
         )
+        if result.exit_code == 127 and "python3" in result.combined_text:
+            self._use_shell_editor = True
+            return self._run_editor_shell(payload)
         text = result.stdout.decode("utf-8", errors="replace").strip()
         if result.exit_code != 0:
             return {"error": result.combined_text or f"editor exited {result.exit_code}"}
@@ -260,8 +488,75 @@ class AgentBenchFileEditorExecutor(ToolExecutor):
             return {"error": text or "editor returned empty response"}
         return loaded if isinstance(loaded, dict) else {"error": "editor returned non-object response"}
 
+    def _run_editor_shell(self, payload: dict[str, object]) -> dict[str, object]:
+        env = self._shell_editor_env(payload)
+        result = self.client.exec_argv(
+            [os.getenv("AGENT_BENCH_SANDBOX_BASH", "bash"), "-lc", EDITOR_SHELL_SCRIPT],
+            env=env,
+            timeout_seconds=default_file_tool_timeout_seconds(),
+        )
+        text = result.stdout.decode("utf-8", errors="replace")
+        if result.exit_code != 0:
+            return {"error": result.combined_text or f"shell editor exited {result.exit_code}"}
+        loaded = self._parse_shell_editor_output(text)
+        if loaded.get("error"):
+            return loaded
+        command = str(payload.get("command") or "")
+        if command == "create" and loaded.get("prev_exist") is False:
+            loaded["old_content"] = None
+        return loaded
+
+    @staticmethod
+    def _shell_editor_env(payload: dict[str, object]) -> dict[str, str]:
+        view_range = payload.get("view_range")
+        env = {
+            "COMMAND_B64": _b64_text(payload.get("command")),
+            "PATH_B64": _b64_text(payload.get("path")),
+            "FILE_TEXT_B64": _b64_text(payload.get("file_text")),
+            "OLD_STR_B64": _b64_text(payload.get("old_str")),
+            "NEW_STR_B64": _b64_text(payload.get("new_str")),
+            "INSERT_LINE_B64": _b64_text(payload.get("insert_line")),
+        }
+        if isinstance(view_range, list) and len(view_range) == 2:
+            env["VIEW_START"] = str(view_range[0])
+            env["VIEW_END"] = str(view_range[1])
+        return env
+
+    @staticmethod
+    def _parse_shell_editor_output(text: str) -> dict[str, object]:
+        fields: dict[str, str] = {}
+        pattern = re.compile(
+            r"^__AGENT_BENCH_EDITOR_([A-Z_]+)__\n(.*?)\n__AGENT_BENCH_EDITOR_END_\1__$",
+            re.MULTILINE | re.DOTALL,
+        )
+        for match in pattern.finditer(text):
+            label = match.group(1)
+            value = "".join(match.group(2).splitlines())
+            try:
+                fields[label] = base64.b64decode(value.encode("ascii")).decode("utf-8", errors="replace")
+            except Exception as exc:  # noqa: BLE001 - malformed helper output should be surfaced to the agent.
+                return {"error": f"failed to decode shell editor field {label}: {exc}"}
+        if not fields:
+            return {"error": text.strip() or "shell editor returned empty response"}
+        prev_exist = fields.get("PREV_EXIST", "true").strip().lower() == "true"
+        return {
+            "error": fields.get("ERROR") or "",
+            "text": fields.get("TEXT") or "",
+            "prev_exist": prev_exist,
+            "old_content": fields.get("OLD_CONTENT") or "",
+            "new_content": fields.get("NEW_CONTENT") or "",
+        }
+
     def close(self) -> None:
         return None
+
+
+def _b64_text(value: object) -> str:
+    if value is None:
+        text = ""
+    else:
+        text = str(value)
+    return base64.b64encode(text.encode("utf-8")).decode("ascii")
 
 
 def register_agent_bench_tools() -> None:
