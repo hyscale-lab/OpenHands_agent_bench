@@ -10,11 +10,17 @@ from openhands.agent_bench.tool_bridge import AgentBenchBridgeError, BridgeClien
 if TYPE_CHECKING:
     from openhands.sdk.conversation import LocalConversation
 
+try:
+    from openhands.sdk.tool import ToolExecutor
+except ImportError:  # pragma: no cover - SDK is present in the runtime image.
+    class ToolExecutor:  # type: ignore[no-redef]
+        pass
+
 
 CWD_MARKER = "__AGENT_BENCH_OPENHANDS_CWD__="
 
 
-class AgentBenchTerminalExecutor:
+class AgentBenchTerminalExecutor(ToolExecutor):
     is_pooled = False
 
     def __init__(self, *, cwd: str | None = None, session_id: str | None = None) -> None:
@@ -188,7 +194,7 @@ except Exception as exc:
 """
 
 
-class AgentBenchFileEditorExecutor:
+class AgentBenchFileEditorExecutor(ToolExecutor):
     def __init__(self, *, cwd: str | None = None, session_id: str | None = None) -> None:
         self.client = BridgeClient(cwd=cwd, session_id=session_id)
         self._history: dict[str, list[str | None]] = {}
